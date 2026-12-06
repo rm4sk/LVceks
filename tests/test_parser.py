@@ -480,6 +480,21 @@ class RimiTests(unittest.TestCase):
         self.assertEqual([it["price"] for it in result["items"]], [0.55, 3.18, 0.31])
         self.assertEqual([it["weight"] for it in result["items"]], [30, 1000, 300])
 
+    def test_noisy_lidl_discount_and_copsi_fix(self) -> None:
+        lines = [
+            "0036645 Rievoti c0psi ar sieru un sIp",
+            "0,99 X 1,000 gab. 0,99 A",
+            "Lidl Plus atlaide ~0,20 A",
+            "0080000 Banani",
+            "0,99 X 0,872 KG 0,86 A",
+            "Lidl Plus atlaide ~0 ,C 08 A",
+            "Kopā apmaksai 1,57",
+        ]
+        result = parser.parse_ocr_text("\n".join(lines))
+        self.assertTrue(result["total_match"])
+        self.assertEqual(result["items"][0]["aliases"]["en"], "Chips")
+        self.assertEqual([it["price"] for it in result["items"]], [0.79, 0.78])
+
 
 if __name__ == "__main__":
     unittest.main()

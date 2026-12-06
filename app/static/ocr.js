@@ -73,7 +73,7 @@
     return workerPromise;
   }
 
-  async function preprocessImageToCanvas(blobOrDataUrl) {
+  async function decodeImage(blobOrDataUrl) {
     let blob;
     if (typeof blobOrDataUrl === 'string') {
       const resp = await fetch(blobOrDataUrl);
@@ -82,30 +82,37 @@
       blob = blobOrDataUrl;
     }
 
-    let bitmap;
     if (typeof createImageBitmap === 'function') {
-      bitmap = await createImageBitmap(blob);
-    } else {
-      bitmap = await new Promise((resolve, reject) => {
-        const img = new Image();
-        const url = URL.createObjectURL(blob);
-        img.onload = () => {
-          URL.revokeObjectURL(url);
-          resolve(img);
-        };
-        img.onerror = (e) => {
-          URL.revokeObjectURL(url);
-          reject(e);
-        };
-        img.src = url;
-      });
+      return createImageBitmap(blob);
     }
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      const url = URL.createObjectURL(blob);
+      img.onload = () => {
+        URL.revokeObjectURL(url);
+        resolve(img);
+      };
+      img.onerror = (e) => {
+        URL.revokeObjectURL(url);
+        reject(e);
+      };
+      img.src = url;
+    });
+  }
 
-    const srcW = bitmap.width || bitmap.naturalWidth;
-    const srcH = bitmap.height || bitmap.naturalHeight;
-    if (!srcW || !srcH) {
+  async function preprocessImageToCanvas(blobOrDataUrl, rotationDeg = 0) {
+    const bitmap = await decodeImage(blobOrDataUrl);
+    const rawW = bitmap.width || bitmap.naturalWidth;
+    const rawH = bitmap.height || bitmap.naturalHeight;
+    if (!rawW || !rawH) {
+      if (typeof bitmap.close === 'function') bitmap.close();
       throw new Error('Could not decode image');
     }
+
+    const quarter = ((rotationDeg % 360) + 360) % 360;
+    const swapped = quarter === 90 || quarter === 270;
+    const srcW = swapped ? rawH : rawW;
+    const srcH = swapped ? rawW : rawH;
 
     // Scale to OCR-friendly dimensions: upscale narrow thermal receipts (~346 px),
     // downscale huge camera shots so browser WASM stays crisp and fast.
@@ -128,7 +135,17 @@
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+    if (quarter) {
+      ctx.save();
+      ctx.translate(targetW / 2, targetH / 2);
+      ctx.rotate((quarter * Math.PI) / 180);
+      const drawW = swapped ? targetH : targetW;
+      const drawH = swapped ? targetW : targetH;
+      ctx.drawImage(bitmap, -drawW / 2, -drawH / 2, drawW, drawH);
+      ctx.restore();
+    } else {
+      ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+    }
     if (typeof bitmap.close === 'function') bitmap.close();
 
     // Grayscale + 1% percentile autocontrast (mirrors Pillow ImageOps.autocontrast).
@@ -177,9 +194,9 @@
     return canvas;
   }
 
-  async function recognizeImage(blobOrDataUrl, psm, onStatus) {
+  async function recognizeImage(blobOrDataUrl, psm, onStatus, rotationDeg = 0) {
     if (onStatus) onStatus('preparing', 0);
-    const canvas = await preprocessImageToCanvas(blobOrDataUrl);
+    const canvas = await preprocessImageToCanvas(blobOrDataUrl, rotationDeg);
     const worker = await getWorker(onStatus);
     await worker.setParameters({
       tessedit_pageseg_mode: String(psm || '6'),
@@ -223,10 +240,8 @@
     return sa[0] > sb[0] || (sa[0] === sb[0] && sa[1] > sb[1]);
   }
 
-  async function recognizePhoto(file, onStatus) {
-    // Pass 1: PSM 6 (single uniform block — preserves exact top-to-bottom order
-    // on Rimi receipts and clean Lidl photos).
-    const text6 = await recognizeImage(file, '6', onStatus);
+  async function recognizePhotoAtRotation(file, rotationDeg, onStatus) {
+    const text6 = await recognizeImage(file, '6', onStatus, rotationDeg);
     if (onStatus) onStatus('parsing', 100);
     let best = null;
     let firstErr = null;
@@ -236,8 +251,6 @@
       firstErr = err;
     }
 
-    // Pass 2: if pass 1 didn't match the printed total or found < 2 items,
-    // try PSM 4 (variable-size single column, often helps tilted Lidl photos).
     const needsRetry =
       !best ||
       best.items.length < 2 ||
@@ -246,7 +259,7 @@
 
     if (needsRetry) {
       try {
-        const text4 = await recognizeImage(file, '4', onStatus);
+        const text4 = await recognizeImage(file, '4', onStatus, rotationDeg);
         if (onStatus) onStatus('parsing', 100);
         const second = await parseTextOnServer(text4, file.name, 'photo');
         if (isBetter(second, best)) {
@@ -257,8 +270,37 @@
       }
     }
 
+    if (!best) throw firstErr || new Error('Could not recognize items from photo');
+    return best;
+  }
+
+  async function recognizePhoto(file, onStatus) {
+    // Detect sideways (stripped-EXIF landscape) phone shots and rotate automatically.
+    let isLandscape = false;
+    try {
+      const probe = await decodeImage(file);
+      const w = probe.width || probe.naturalWidth;
+      const h = probe.height || probe.naturalHeight;
+      isLandscape = w > h * 1.05;
+      if (typeof probe.close === 'function') probe.close();
+    } catch (_) {
+      isLandscape = false;
+    }
+
+    const rotations = isLandscape ? [90, 270, 0] : [0];
+    let best = null;
+    let lastErr = null;
+    for (const rot of rotations) {
+      try {
+        const res = await recognizePhotoAtRotation(file, rot, onStatus);
+        if (isBetter(res, best)) best = res;
+        if (res.total_match && res.items.length >= 2) break;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
     if (!best) {
-      throw firstErr || new Error('Could not recognize items from photo');
+      throw lastErr || new Error('Could not recognize items from photo');
     }
     return best;
   }

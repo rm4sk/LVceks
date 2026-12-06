@@ -92,6 +92,7 @@ def strip_diacritics(text: str) -> str:
 # regularly loses the diacritics from.  Unknown words are left untouched.
 _WORD_FIXES = {
     "cipsi": "čipsi",
+    "copsi": "čipsi",
     "cepsi": "čipsi",
     "čepsi": "čipsi",
     "cips1": "čipsi",
@@ -1001,9 +1002,14 @@ def _discount_amount(line: str, lines: list[str], idx: int, used: set[int]) -> f
     so the next line must be checked first.  Looking at the previous line first
     stole the item's own price (`7,49 A`) and turned a 5,59 € coffee into 0,00 €.
     """
-    match = re.search(r"(\d+[.,]\d{2})(?!\d)", _squeeze_numbers(line))
+    squeezed = _squeeze_numbers(line)
+    match = re.search(r"(\d+[.,]\d{2})(?!\d)", squeezed)
     if match:
         return abs(to_float(match.group(1)))
+    # OCR sometimes inserts one stray letter/space around the decimal comma: `~0 ,C 08 A`.
+    noisy = re.search(r"(\d+)\s*[.,]\s*[A-Za-z]\s*(\d{2})(?!\d)", squeezed)
+    if noisy:
+        return abs(float(f"{noisy.group(1)}.{noisy.group(2)}"))
     if idx + 1 < len(lines) and idx + 1 not in used and _is_money_only(lines[idx + 1]):
         value = abs(to_float(lines[idx + 1]))
         if value:
@@ -1760,7 +1766,31 @@ def _retotal(result, total: float) -> dict[str, Any]:
     return result
 
 
-def parse_photo(data: bytes, filename: str | None = None) -> dict[str, Any]:
+def _rotated_bytes(data: bytes, angle: int) -> bytes:
+    """Return EXIF-transposed image rotated by angle degrees (90/-90) as JPEG bytes."""
+    from PIL import Image, ImageOps
+
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+    im = im.rotate(angle, expand=True)
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=95)
+    return buf.getvalue()
+
+
+def _is_landscape_photo(data: bytes) -> bool:
+    """True when EXIF-transposed photo is wider than tall (sideways phone shot)."""
+    if not data:
+        return False
+    try:
+        from PIL import Image, ImageOps
+
+        im = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+        return im.width > im.height * 1.05
+    except Exception:
+        return False
+
+
+def _parse_photo_single(data: bytes, filename: str | None = None) -> dict[str, Any]:
     image = _preprocess_image(data)
 
     primary_error: Exception | None = None
@@ -1806,9 +1836,7 @@ def parse_photo(data: bytes, filename: str | None = None) -> dict[str, Any]:
 
     # The item list is the best-effort reading, but the printed total is a fact
     # from the receipt: never let a weak total (a misread VAT row) make a
-    # half-read receipt look balanced.  Verified on the 13.11 Lidl photo, where
-    # Tesseract's items summed to a misread 5,05 € while the printed
-    # `Kopā apmaksai` clearly said 8,14 €.
+    # half-read receipt look balanced.
     source_result = max(
         attempts,
         key=lambda a: (TOTAL_SOURCE_RANK.get(a[2].get("total_source"), 0)),
@@ -1831,10 +1859,6 @@ def parse_photo(data: bytes, filename: str | None = None) -> dict[str, Any]:
     )
     if best_lines is not None:
         best["raw_text"] = "\n".join(best_lines)[:20000]
-        # The items may come from the second engine while the printed date was
-        # only readable in the first one's text (`LAIKS 2026-11-12 13:37`).
-        # The printed date always wins over the file name, so borrow it instead
-        # of silently keeping the photo's date.
         if not detect_date("\n".join(best_lines)):
             for _name, lines, _result in attempts:
                 printed_date = detect_date("\n".join(lines))
@@ -1845,6 +1869,49 @@ def parse_photo(data: bytes, filename: str | None = None) -> dict[str, Any]:
                     ]
                     break
     return best
+
+
+def parse_photo(data: bytes, filename: str | None = None) -> dict[str, Any]:
+    """Parse a receipt photo, auto-rotating sideways (stripped-EXIF) shots."""
+    if not _is_landscape_photo(data):
+        return _parse_photo_single(data, filename=filename)
+
+    def _orient_score(res: dict[str, Any] | None) -> tuple[int, int]:
+        if res is None:
+            return (-1, -1)
+        mismatch = res.get("mismatch")
+        has_total = bool(res.get("total_source"))
+        if has_total and mismatch is not None and abs(mismatch) <= 0.02:
+            rank = 2
+        elif has_total:
+            rank = 1
+        else:
+            rank = 0
+        return (rank, len(res.get("items") or []))
+
+    # Chat apps often strip EXIF orientation, leaving receipt photos sideways
+    # (wider than tall). Try 90° CW, then 90° CCW, then original orientation.
+    best: dict[str, Any] | None = None
+    last_error: Exception | None = None
+    for angle in (-90, 90, 0):
+        candidate_bytes = data if angle == 0 else _rotated_bytes(data, angle)
+        try:
+            res = _parse_photo_single(candidate_bytes, filename=filename)
+        except Exception as exc:
+            last_error = exc
+            continue
+        if _orient_score(res) > _orient_score(best):
+            best = res
+        if res.get("total_match") and res.get("total_source") and len(res.get("items") or []) >= 2:
+            break
+    if best is not None:
+        return best
+    if last_error is not None:
+        raise last_error
+    raise ValueError(
+        "Не удалось распознать позиции на фото. Попробуйте снять чек ровнее "
+        "или введите данные вручную."
+    )
 
 
 def fmt_money(value: float) -> str:
