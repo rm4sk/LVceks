@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "receipts": [
+    {
+      "id": "r_demo_lidl_20261101",
+      "store": "Lidl",
+      "date": "2026-11-01",
+      "source": "photo",
+      "createdAt": "2026-11-01T15:57:45",
+      "updatedAt": "2026-11-01T15:57:45",
+      "items": [
+        { "name": "Čipsi ar tomātu garšu", "weight": 0, "price": 0.77 },
+        { "name": "Skābais krējums 20% 400g", "weight": 400, "price": 0.96 },
+        { "name": "Kefīrs 2% 1kg", "weight": 1000, "price": 0.73 },
+        { "name": "Marinēti gurķi, pikanti", "weight": 0, "price": 1.8 },
+        { "name": "Burkāni", "weight": 662, "price": 0.18 },
+        { "name": "Jaunie kartupeļi", "weight": 1430, "price": 0.4 }
+      ]
+    },
+    {
+      "id": "r_demo_maxima_20260225",
+      "store": "Maxima",
+      "date": "2026-02-25",
+      "source": "pdf",
+      "createdAt": "2026-02-25T11:48:03",
+      "updatedAt": "2026-02-25T11:48:03",
+      "items": [
+        { "name": "Baltmaize MANA MAIZE 500g", "weight": 500, "price": 0.62 },
+        { "name": "Siers TILZĪTES CESVAINES PIENS 50% kg", "weight": 282, "price": 1.68 },
+        { "name": "Saldējums meža ogu-plombīra MIO&RIO 120g", "weight": 120, "price": 0.74 },
+        { "name": "Kartupeļi 50+ kg", "weight": 1440, "price": 0.27 },
+        { "name": "Uzkoda Borek ar sieru un spinātiem 85g", "weight": 85, "price": 0.58 },
+        { "name": "Biezpiens FARM MILK 9% 180g", "weight": 180, "price": 0.74 },
+        { "name": "Vistu olas brūnās M/L BALTICOVO 10gab.", "weight": 0, "price": 1.98 },
+        { "name": "Enerģ. dz. MONSTER Energy Zero 0,5L D", "weight": 500, "price": 0.98 },
+        { "name": "Papildus depozīta maksa", "weight": 0, "price": 0.1 }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+[Unit]
+Description=LVceks grocery receipt tracker web app
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lvceks
+Group=lvceks
+WorkingDirectory=/opt/lvceks
+Environment=HOME=/opt/lvceks
+Environment=PYTHONIOENCODING=utf-8
+ExecStart=/opt/lvceks/.venv/bin/python app/server.py --host 0.0.0.0 --port 8765 --no-browser
+Restart=on-failure
+RestartSec=3
+# Do not restart forever when the data file is corrupt: the server exits with
+# code 1 on purpose and leaves the file untouched.
+RestartPreventExitStatus=1
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

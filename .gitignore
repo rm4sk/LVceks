@@ -1,0 +1,34 @@
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Local user data, backups, and personal receipts (never commit!)
+app/data/
+backups/
+rimi ceks/
+samples/
+docs/
+/*.jpg
+/*.jpeg
+/*.png
+/*.pdf
+*.log
+
+# Personal host / deployment configs & local helper scripts
+Обновить миниПК.bat
+DEPLOY.md
+IMPORT.md
+deploy/README.md
+deploy/update-minipc.cfg
+deploy/update-minipc.ps1
+deploy/minipc-update.sh
+deploy/cheki-pc.py
+deploy/cheki-pc.bat
+deploy/shopping-import.service
+
+# OS files
+.DS_Store
+Thumbs.db

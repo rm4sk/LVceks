@@ -1,0 +1,9 @@
+# Core dependencies (Python 3.10+)
+openpyxl==3.1.5
+PyMuPDF==2.0
+Pillow==13.0.0
+numpy==2.5.4
+
+# Optional: improves server-side OCR for paper receipt photos.
+# Not required when using Browser OCR mode or local Tesseract CLI.
+easyocr==1.7.2
