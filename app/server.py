@@ -21,11 +21,13 @@ import base64
 import json
 import mimetypes
 import os
+import queue
 import re
 import shutil
 import socket
 import sys
 import threading
+import time
 import traceback
 import uuid
 import webbrowser
@@ -212,7 +214,15 @@ def normalize_receipt(
         else:
             receipt_id = f"r_{uuid.uuid4().hex[:12]}"
 
-    return {
+    raw_warnings = payload.get("warnings")
+    warnings_list: list[str] = []
+    if isinstance(raw_warnings, list):
+        for w in raw_warnings[:5]:
+            clean_w = parser.clean_spaces(sanitize_text(w, 240))
+            if clean_w:
+                warnings_list.append(clean_w)
+
+    record: dict[str, Any] = {
         "id": receipt_id,
         "store": store,
         "date": iso_date,
@@ -222,6 +232,9 @@ def normalize_receipt(
         "updatedAt": updated,
         "items": items,
     }
+    if warnings_list:
+        record["warnings"] = warnings_list
+    return record
 
 
 def public_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
@@ -245,6 +258,8 @@ def public_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
         "updatedAt": receipt.get("updatedAt", ""),
         "items": items,
     }
+    if receipt.get("warnings"):
+        data["warnings"] = list(receipt["warnings"])
     data["totalWeight"] = sum(int(it["weight"]) for it in items)
     data["total"] = _money(sum(int(it.get("price_cents", 0)) for it in receipt.get("items", [])))
     return data
@@ -310,7 +325,167 @@ def current_state() -> dict[str, Any]:
             "version": APP_VERSION,
             "owners": _db_owners(),
             "receipts": [public_receipt(r) for r in sorted_receipts(_DB["receipts"])],
+            "jobs": list_jobs(),
         }
+
+
+# --------------------------------------------------------------------------
+# background import queue (upload & close tab; auto-saves receipt on finish)
+# --------------------------------------------------------------------------
+
+_IMPORT_QUEUE: queue.Queue[tuple[str, str, bytes, str, str]] = queue.Queue()
+_JOBS: dict[str, dict[str, Any]] = {}
+_JOBS_LOCK = threading.Lock()
+_WORKER_THREAD: threading.Thread | None = None
+
+
+def _log_ocr_summary(kind: str, elapsed: float, result: dict[str, Any]) -> None:
+    engine = result.get("engine") or "text"
+    store = result.get("store") or "?"
+    items = len(result.get("items") or [])
+    total = result.get("total")
+    mism = result.get("mismatch")
+    attempts = result.pop("_attempts", "")
+    extra = f" attempts=[{attempts}]" if attempts else ""
+    sys.stderr.write(
+        f"[ocr] {kind} {elapsed:.1f}s engine={engine} store={store} "
+        f"items={items} total={total} mismatch={mism}{extra}\n"
+    )
+    if mism is not None and abs(float(mism)) > 0.02 and result.get("raw_text"):
+        snippet = " | ".join(
+            ln.strip() for ln in str(result["raw_text"]).splitlines() if ln.strip()
+        )[:700]
+        sys.stderr.write(f"[ocr-mismatch] {snippet}\n")
+    sys.stderr.flush()
+
+
+def _prune_jobs_locked() -> None:
+    if len(_JOBS) <= 30:
+        return
+    removable = [
+        jid
+        for jid, j in sorted(_JOBS.items(), key=lambda kv: kv[1].get("_ts", 0.0))
+        if j.get("status") in {"done", "error"}
+    ]
+    for jid in removable[: max(0, len(_JOBS) - 20)]:
+        _JOBS.pop(jid, None)
+
+
+def _public_job(job: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in job.items() if not k.startswith("_")}
+
+
+def list_jobs() -> list[dict[str, Any]]:
+    now = time.monotonic()
+    with _JOBS_LOCK:
+        visible = []
+        for job in _JOBS.values():
+            status = job.get("status")
+            if status == "done" and (now - float(job.get("_done_ts") or 0.0)) > 120.0:
+                continue
+            visible.append(_public_job(job))
+        visible.sort(key=lambda j: str(j.get("createdAt") or ""), reverse=True)
+        return visible[:20]
+
+
+def dismiss_job(job_id: str) -> None:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if not job:
+            return
+        if job.get("status") in {"done", "error"}:
+            _JOBS.pop(job_id, None)
+
+
+def _run_import_worker() -> None:
+    while True:
+        job_id, kind, data, filename, owner = _IMPORT_QUEUE.get()
+        t0 = time.monotonic()
+        with _JOBS_LOCK:
+            job = _JOBS.get(job_id)
+            if job:
+                job["status"] = "processing"
+        try:
+            if kind == "pdf":
+                result = parser.parse_pdf(data, filename=filename)
+            else:
+                result = parser.parse_photo(data, filename=filename)
+            result["totalWeight"] = sum(int(it["weight"]) for it in result["items"])
+            _log_ocr_summary(f"queue-{kind}", time.monotonic() - t0, result)
+            receipt_payload: dict[str, Any] = {
+                "store": result.get("store") or "Магазин",
+                "date": result.get("date") or date.today().isoformat(),
+                "owner": owner,
+                "source": result.get("source") or kind,
+                "items": result.get("items") or [],
+            }
+            if result.get("warnings"):
+                receipt_payload["warnings"] = list(result["warnings"])
+            saved, _created = add_receipt(receipt_payload)
+            with _JOBS_LOCK:
+                job = _JOBS.get(job_id)
+                if job:
+                    job["status"] = "done"
+                    job["finishedAt"] = datetime.now().isoformat(timespec="seconds")
+                    job["_done_ts"] = time.monotonic()
+                    job["receiptId"] = saved["id"]
+                    job["store"] = saved["store"]
+                    job["total"] = saved["total"]
+                    job["itemsCount"] = len(saved["items"])
+                    job["mismatch"] = result.get("mismatch")
+                    job["engine"] = result.get("engine") or kind
+                    if saved.get("warnings"):
+                        job["warnings"] = list(saved["warnings"])
+        except Exception as exc:
+            sys.stderr.write(f"[queue] {job_id} ({filename}) failed: {exc}\n")
+            sys.stderr.flush()
+            with _JOBS_LOCK:
+                job = _JOBS.get(job_id)
+                if job:
+                    job["status"] = "error"
+                    job["finishedAt"] = datetime.now().isoformat(timespec="seconds")
+                    job["_done_ts"] = time.monotonic()
+                    job["error"] = sanitize_text(str(exc), 240) or "Не удалось распознать чек"
+        finally:
+            _IMPORT_QUEUE.task_done()
+
+
+def _ensure_import_worker() -> None:
+    global _WORKER_THREAD
+    with _JOBS_LOCK:
+        if _WORKER_THREAD is None or not _WORKER_THREAD.is_alive():
+            _WORKER_THREAD = threading.Thread(
+                target=_run_import_worker, name="lvceks-import-worker", daemon=True
+            )
+            _WORKER_THREAD.start()
+
+
+def enqueue_import_job(kind: str, data: bytes, filename: str, owner: str) -> dict[str, Any]:
+    job_id = f"job_{uuid.uuid4().hex[:10]}"
+    clean_owner = _valid_id(owner) or "me"
+    if clean_owner != "me":
+        with LOCK:
+            known = {o["id"] for o in _db_owners()}
+        if clean_owner not in known:
+            clean_owner = "me"
+    job = {
+        "id": job_id,
+        "status": "queued",
+        "kind": kind,
+        "owner": clean_owner,
+        "filename": sanitize_text(filename, 120) or ("receipt.pdf" if kind == "pdf" else "photo.jpg"),
+        "createdAt": datetime.now().isoformat(timespec="seconds"),
+        "finishedAt": None,
+        "receiptId": None,
+        "error": None,
+        "_ts": time.monotonic(),
+    }
+    with _JOBS_LOCK:
+        _JOBS[job_id] = job
+        _prune_jobs_locked()
+    _ensure_import_worker()
+    _IMPORT_QUEUE.put((job_id, kind, data, filename, clean_owner))
+    return _public_job(job)
 
 
 def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
@@ -620,6 +795,14 @@ class Handler(BaseHTTPRequestHandler):
     # A stalled connection must not hold a worker thread forever.
     timeout = 60
 
+    def handle(self) -> None:
+        # Mobile browsers routinely drop idle HTTP/1.1 keep-alive sockets with
+        # TCP RST; suppress noisy tracebacks on normal client disconnects.
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+
     # ---- security --------------------------------------------------------
     def _check_request(self, state_changing: bool = False) -> None:
         host_header = self.headers.get("Host") or ""
@@ -780,8 +963,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error_json(str(exc), 400)
         except RuntimeError as exc:
             self._send_error_json(str(exc), 422)
-        except BrokenPipeError:
-            pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
         except Exception as exc:  # pragma: no cover
             traceback.print_exc()
             self._send_error_json(f"Внутренняя ошибка: {exc}", 500)
@@ -846,8 +1029,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/import/pdf":
                 self._require_binary()
                 data = self._read_body()
+                t0 = time.monotonic()
                 result = parser.parse_pdf(data, filename=self._upload_filename())
                 result["totalWeight"] = sum(int(it["weight"]) for it in result["items"])
+                self._log_ocr("pdf", time.monotonic() - t0, result)
                 self._send_json(result)
                 return
             if path == "/api/import/pdf-images":
@@ -870,11 +1055,29 @@ class Handler(BaseHTTPRequestHandler):
                 ]
                 self._send_json({"mode": "images", "images": encoded})
                 return
+            if path == "/api/import/queue":
+                self._require_binary()
+                data = self._read_body()
+                filename = self._upload_filename()
+                ctype = self._content_type()
+                req_kind = (self.headers.get("X-File-Kind") or "").strip().lower()
+                if req_kind in {"pdf", "photo"}:
+                    kind = req_kind
+                elif ctype in {"application/pdf", "application/x-pdf"} or filename.lower().endswith(".pdf"):
+                    kind = "pdf"
+                else:
+                    kind = "photo"
+                owner = sanitize_text(unquote(self.headers.get("X-Owner-Id") or "me"), 40) or "me"
+                job = enqueue_import_job(kind, data, filename, owner)
+                self._send_json({"job": job}, 202)
+                return
             if path == "/api/import/photo":
                 self._require_binary()
                 data = self._read_body()
+                t0 = time.monotonic()
                 result = parser.parse_photo(data, filename=self._upload_filename())
                 result["totalWeight"] = sum(int(it["weight"]) for it in result["items"])
+                self._log_ocr("photo", time.monotonic() - t0, result)
                 self._send_json(result)
                 return
             if path == "/api/parse/text":
@@ -955,6 +1158,13 @@ class Handler(BaseHTTPRequestHandler):
                 owner, owners = update_owner(owner_id, payload.get("name", ""))
                 self._send_json({"owner": owner, "owners": owners})
                 return
+            if path.startswith("/api/jobs/"):
+                job_id = path[len("/api/jobs/"):].strip("/")
+                if not _valid_id(job_id):
+                    raise ValueError("Invalid job id")
+                dismiss_job(job_id)
+                self._send_json({"ok": True})
+                return
             if path.startswith("/api/receipts/"):
                 receipt_id = path[len("/api/receipts/"):].strip("/")
                 if not _valid_id(receipt_id):
@@ -979,6 +1189,13 @@ class Handler(BaseHTTPRequestHandler):
                 owners = delete_owner(owner_id)
                 self._send_json({"ok": True, "owners": owners})
                 return
+            if path.startswith("/api/jobs/"):
+                job_id = path[len("/api/jobs/"):].strip("/")
+                if not _valid_id(job_id):
+                    raise ValueError("Invalid job id")
+                dismiss_job(job_id)
+                self._send_json({"ok": True})
+                return
             if path.startswith("/api/receipts/"):
                 receipt_id = path[len("/api/receipts/"):].strip("/")
                 if not _valid_id(receipt_id):
@@ -989,6 +1206,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error_json("Не найдено", 404)
 
         self._guard(handle)
+
+    def _log_ocr(self, kind: str, elapsed: float, result: dict[str, Any]) -> None:
+        _log_ocr_summary(kind, elapsed, result)
 
     def log_message(self, fmt: str, *args: Any) -> None:
         # keep the console quiet for successful static requests, but show

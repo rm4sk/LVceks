@@ -13,6 +13,8 @@
   const state = {
     receipts: [],
     owners: [{ id: 'me', name: '' }],
+    jobs: [],
+    notifiedJobs: new Set(),
     filterStore: '',
     filterOwner: '',
     route: null,
@@ -25,6 +27,7 @@
     saving: false,
     signature: '',
     pollTimer: null,
+    fastPollTimer: null,
     remoteNotice: false,
     exportMenuOpen: false,
     settingsOpen: false,
@@ -248,8 +251,32 @@
     return message;
   }
 
-  function stateSignature(owners, receipts) {
-    return JSON.stringify({ owners: owners || [], receipts: receipts || [] });
+  function stateSignature(owners, receipts, jobs) {
+    return JSON.stringify({ owners: owners || [], receipts: receipts || [], jobs: jobs || [] });
+  }
+
+  function syncJobPolling() {
+    const hasActive = (state.jobs || []).some(
+      (j) => j.status === 'queued' || j.status === 'processing'
+    );
+    if (hasActive && !state.fastPollTimer) {
+      state.fastPollTimer = setInterval(refreshState, 3500);
+    } else if (!hasActive && state.fastPollTimer) {
+      clearInterval(state.fastPollTimer);
+      state.fastPollTimer = null;
+    }
+  }
+
+  function notifyCompletedJobs(jobs) {
+    for (const job of jobs || []) {
+      if (job.status === 'done' && !state.notifiedJobs.has(job.id)) {
+        state.notifiedJobs.add(job.id);
+        showToast(t('autoSavedToast', {
+          store: job.store || '—',
+          price: formatMoney(job.total || 0),
+        }));
+      }
+    }
   }
 
   function editorIsDirty() {
@@ -301,11 +328,17 @@
       const incomingOwners = Array.isArray(data.owners) && data.owners.length
         ? data.owners
         : [{ id: 'me', name: '' }];
-      const signature = stateSignature(incomingOwners, incomingReceipts);
-      if (signature === state.signature) return;
+      const incomingJobs = Array.isArray(data.jobs) ? data.jobs : [];
+      const signature = stateSignature(incomingOwners, incomingReceipts, incomingJobs);
+      if (signature === state.signature) {
+        syncJobPolling();
+        return;
+      }
 
       const route = parseRoute();
       if (route.name === 'new' || route.name === 'edit') {
+        state.jobs = incomingJobs;
+        syncJobPolling();
         state.remoteNotice = true;
         if (route.name === 'edit' && state.editor) {
           const remote = incomingReceipts.find((receipt) => receipt.id === route.id);
@@ -320,7 +353,10 @@
       state.remoteNotice = false;
       state.owners = incomingOwners;
       state.receipts = incomingReceipts;
+      state.jobs = incomingJobs;
       state.signature = signature;
+      syncJobPolling();
+      notifyCompletedJobs(incomingJobs);
       render();
       if (state.settingsOpen) renderSettingsModal();
     } catch (_) {
@@ -752,6 +788,41 @@
     }
   }
 
+  function jobsStripHtml() {
+    const visible = (state.jobs || []).filter(
+      (j) => j.status === 'queued' || j.status === 'processing' || j.status === 'error'
+    );
+    if (!visible.length) return '';
+    const rows = visible.map((job) => {
+      if (job.status === 'error') {
+        return `
+          <div class="job-row is-error">
+            <span class="job-text">${esc(t('jobError', { name: job.filename || 'photo', error: job.error || '' }))}</span>
+            <button type="button" class="btn btn-small" data-dismiss-job="${esc(job.id)}">${esc(t('dismissJob'))}</button>
+          </div>
+        `;
+      }
+      const key = job.status === 'processing' ? 'jobProcessing' : 'jobQueued';
+      return `
+        <div class="job-row">
+          <span class="job-text">${esc(t(key, { name: job.filename || 'photo' }))}</span>
+        </div>
+      `;
+    }).join('');
+    return `<div class="jobs-strip">${rows}</div>`;
+  }
+
+  async function dismissJob(jobId) {
+    try {
+      await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
+    } catch (_) {
+      /* ignore */
+    }
+    state.jobs = (state.jobs || []).filter((j) => j.id !== jobId);
+    state.signature = stateSignature(state.owners, state.receipts, state.jobs);
+    render();
+  }
+
   async function uploadFromList(ownerId, file) {
     const target = normalizeOwnerId(ownerId);
     if (state.uploading[target]) return;
@@ -770,31 +841,63 @@
     setUploadStatus(target, t('reading'));
 
     try {
+      // Server mode: queue immediately in background on the miniPC and auto-save
+      // so the user does not have to keep the browser tab open.
+      if (state.ocrMode === 'server') {
+        const response = await fetch('/api/import/queue', {
+          method: 'POST',
+          headers: {
+            'Content-Type': file.type || 'application/octet-stream',
+            'X-File-Name': encodeURIComponent(file.name || ''),
+            'X-Owner-Id': encodeURIComponent(target),
+            'X-File-Kind': kind,
+          },
+          body: file,
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
+        if (payload.job) {
+          state.jobs = [payload.job, ...(state.jobs || []).filter((j) => j.id !== payload.job.id)];
+          state.signature = stateSignature(state.owners, state.receipts, state.jobs);
+          syncJobPolling();
+        }
+        showToast(t('queuedToast'));
+        render();
+        return;
+      }
+
+      // Browser mode: recognize locally then auto-save immediately too.
       const data = await importFileViaActiveMode(file, kind, (msg) => {
         setUploadStatus(target, msg);
       });
       if (!Array.isArray(data.items) || !data.items.length) throw new Error(t('noItemsFound'));
 
-      if (editorIsDirty()) {
-        const replace = window.confirm(t('replaceConfirm'));
-        if (!replace) {
-          state.pendingImport = { owner: target, data };
-          showToast(t('pendingToast'), true);
-          return;
-        }
-        applyImportData(data);
-        state.editor.owner = target;
-        const ownerRadio = document.querySelector(`input[name="owner"][value="${CSS.escape(target)}"]`);
-        if (ownerRadio) ownerRadio.checked = true;
-        return;
+      const savePayload = {
+        store: data.store || 'Lidl',
+        date: data.date || todayIso(),
+        owner: target,
+        source: data.source || kind,
+        items: data.items,
+      };
+      if (Array.isArray(data.warnings) && data.warnings.length) {
+        savePayload.warnings = data.warnings;
       }
-
-      state.pendingImport = { owner: target, data };
-      if (parseRoute().name === 'new') {
-        render();
-      } else {
-        location.hash = '#/new';
+      const saveResp = await fetch('/api/receipts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(savePayload),
+      });
+      const savedData = await saveResp.json().catch(() => ({}));
+      if (!saveResp.ok) throw new Error(savedData.error || `HTTP ${saveResp.status}`);
+      if (savedData.receipt) {
+        state.receipts = [savedData.receipt, ...state.receipts.filter((r) => r.id !== savedData.receipt.id)];
+        state.signature = stateSignature(state.owners, state.receipts, state.jobs);
+        showToast(t('autoSavedToast', {
+          store: savedData.receipt.store,
+          price: formatMoney(receiptTotal(savedData.receipt)),
+        }));
       }
+      render();
     } catch (error) {
       setUploadStatus(target, `${t('failedPrefix')}${error.message}`, true);
       showToast(`${t('failedPrefix')}${error.message}`, true);
@@ -862,9 +965,12 @@
       ? visible.map((receipt) => {
         const goods = receiptGoodsPrimary(receipt) || '—';
         const tooltip = receiptGoodsTooltip(receipt);
+        const warnHtml = Array.isArray(receipt.warnings) && receipt.warnings.length
+          ? `<span class="review-badge" title="${esc(receipt.warnings.join(' '))}">${esc(t('needsReviewBadge'))}</span>`
+          : '';
         return `
           <tr class="receipt-row" data-id="${esc(receipt.id)}" tabindex="0" title="${esc(t('openReceiptTitle'))}">
-            <td class="store">${esc(receipt.store)}</td>
+            <td class="store">${esc(receipt.store)}${warnHtml}</td>
             <td class="date">${formatDate(receipt.date)}</td>
             ${multiOwners ? `<td class="owner-cell">${ownerBadge(receipt.owner)}</td>` : ''}
             <td class="goods" title="${esc(tooltip)}">${esc(goods)}</td>
@@ -884,6 +990,7 @@
       </div>
 
       ${uploadPanelHtml()}
+      ${jobsStripHtml()}
 
       <section class="sheet">
         <div class="sheet-bar">
@@ -947,6 +1054,7 @@
       </div>
 
       ${uploadPanelHtml()}
+      ${jobsStripHtml()}
 
       <section class="empty">
         <div class="empty-title">${esc(t('emptyTitle'))}</div>
@@ -985,6 +1093,9 @@
     `).join('');
 
     const ownerPart = hasMultipleOwners() ? `${ownerBadge(receipt.owner)} ` : '';
+    const detailWarningsHtml = Array.isArray(receipt.warnings) && receipt.warnings.length
+      ? `<div class="detail-warnings"><ul>${receipt.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>`
+      : '';
 
     main.innerHTML = `
       <div class="breadcrumb"><a href="#/" data-action="cancel">← ${esc(t('backToReceipts'))}</a></div>
@@ -996,6 +1107,8 @@
         </div>
         <div class="receipt-total"><span>${esc(t('totalLabel'))}</span><strong>${formatMoney(total)} €</strong></div>
       </div>
+
+      ${detailWarningsHtml}
 
       <section class="sheet">
         <div class="sheet-bar">
@@ -1334,7 +1447,9 @@
 
     const viaEngine = data.engine === 'browser-tesseract'
       ? t('recognizedVia', { engine: t('engineBrowser') })
-      : '';
+      : data.engine === 'glm-ocr'
+        ? t('recognizedVia', { engine: 'GLM-OCR' })
+        : '';
     setImportStatus(`${t('recognizedStatus', { items: pluralItems(items.length) })}${viaEngine}`);
     refreshEditorPreview();
   }
@@ -1978,6 +2093,11 @@
   });
 
   main.addEventListener('click', (event) => {
+    const dismissBtn = event.target.closest('button[data-dismiss-job]');
+    if (dismissBtn) {
+      dismissJob(dismissBtn.dataset.dismissJob);
+      return;
+    }
     const nameBtn = event.target.closest('button[data-name-mode]');
     if (nameBtn) {
       setNameMode(nameBtn.dataset.nameMode);
@@ -2058,8 +2178,13 @@
         ? data.owners
         : [{ id: 'me', name: '' }];
       state.receipts = Array.isArray(data.receipts) ? data.receipts : [];
-      state.signature = stateSignature(state.owners, state.receipts);
+      state.jobs = Array.isArray(data.jobs) ? data.jobs : [];
+      for (const job of state.jobs) {
+        if (job.status === 'done') state.notifiedJobs.add(job.id);
+      }
+      state.signature = stateSignature(state.owners, state.receipts, state.jobs);
       state.loading = false;
+      syncJobPolling();
       render();
       if (!state.pollTimer) {
         state.pollTimer = setInterval(refreshState, 15000);

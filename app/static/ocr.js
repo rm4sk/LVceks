@@ -229,15 +229,24 @@
   }
 
   function scoreCandidate(res) {
-    if (!res || !Array.isArray(res.items) || !res.items.length) return [-1, -1];
-    const fits = res.mismatch == null || Math.abs(res.mismatch) <= 0.02 ? 1 : 0;
-    return [fits, res.items.length];
+    if (!res || !Array.isArray(res.items) || !res.items.length) return [-1, -1, -1e9];
+    const hasTotal = Boolean(res.total_source);
+    let rank = 0;
+    let closeness = res.mismatch != null ? -Math.abs(res.mismatch) : -1e6;
+    if (res.mismatch != null && Math.abs(res.mismatch) <= 0.02) {
+      rank = hasTotal ? 2 : 1;
+      closeness = 0;
+    }
+    return [rank, res.items.length, closeness];
   }
 
   function isBetter(a, b) {
     const sa = scoreCandidate(a);
     const sb = scoreCandidate(b);
-    return sa[0] > sb[0] || (sa[0] === sb[0] && sa[1] > sb[1]);
+    for (let i = 0; i < sa.length; i += 1) {
+      if (sa[i] !== sb[i]) return sa[i] > sb[i];
+    }
+    return false;
   }
 
   async function recognizePhotoAtRotation(file, rotationDeg, onStatus) {
@@ -294,7 +303,14 @@
       try {
         const res = await recognizePhotoAtRotation(file, rot, onStatus);
         if (isBetter(res, best)) best = res;
-        if (res.total_match && res.items.length >= 2) break;
+        // Stop rotating once we clearly found the upright orientation:
+        // avoids running 6 full WASM passes on a minor 1-cent mismatch.
+        if (
+          (res.total_source && res.items.length >= 2) ||
+          res.items.length >= 3
+        ) {
+          break;
+        }
       } catch (err) {
         lastErr = err;
       }

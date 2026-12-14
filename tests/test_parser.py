@@ -495,6 +495,159 @@ class RimiTests(unittest.TestCase):
         self.assertEqual(result["items"][0]["aliases"]["en"], "Chips")
         self.assertEqual([it["price"] for it in result["items"]], [0.79, 0.78])
 
+    def test_noisy_summary_discount_and_clipped_price_and_barcode_date(self) -> None:
+        # Real 13.11 Tesseract output patterns:
+        # 1) `1,95 X 1,000 gab,` lost its right-column price -> fall back to 1.95
+        # 2) `S Atlaide 1,14` is the summary discount, not a second discount on Hurma
+        # 3) `4009` (`400g`) must not be treated as a 4009.00 € price
+        # 4) Lidl barcode `0888010009569284121126` encodes 2026-11-12
+        lines = [
+            "0122476 Tortiljas no kviešu miltiem",
+            "1,95 X 1,000 gab,",
+            "5502370 Grieķu jogurts 10%",
+            "4009",
+            "0,65 X 1,000 gab. 0,65 A",
+            "0080656 Hurma 1gab.",
+            "0,99 X 2,000 gab. 1,98 A",
+            "Lidl Plus atlaide -0,66 A",
+            "S Atlaide 1,14",
+            "Kopā apmaksai 3,92",
+            "0888010009569284121126",
+        ]
+        result = parser.parse_ocr_text("\n".join(lines), filename="P_20261113_163759_1.jpg")
+        self.assertEqual(len(result["items"]), 3)
+        self.assertEqual([it["price"] for it in result["items"]], [1.95, 0.65, 1.32])
+        self.assertEqual(result["date"], "2026-11-12")
+        self.assertTrue(result["total_match"])
+        self.assertEqual(result["mismatch"], 0.0)
+
+    def test_landscape_photo_probes_with_tesseract_and_runs_single_full_pass(self) -> None:
+        # Sideways landscape photo must NOT run full EasyOCR 3 times:
+        # _fast_tesseract_probe finds the upright angle (+90), then
+        # _parse_photo_single runs exactly once on that angle.
+        fake_good = {
+            "store": "Lidl",
+            "date": "2026-12-06",
+            "items": [{"name": "A", "price": 1.0, "weight": 0}, {"name": "B", "price": 2.0, "weight": 0}],
+            "total": 3.0,
+            "mismatch": 0.0,
+            "total_match": True,
+            "total_source": "kopa",
+            "source": "photo",
+            "warnings": [],
+            "raw_text": "",
+        }
+
+        def fake_probe(img_bytes: bytes, filename=None):
+            return fake_good if img_bytes == b"rot_90" else None
+
+        with mock.patch.object(parser, "_is_landscape_photo", return_value=True), \
+             mock.patch.object(parser, "_rotated_bytes", side_effect=lambda _d, a: f"rot_{a}".encode()), \
+             mock.patch.object(parser, "_fast_tesseract_probe", side_effect=fake_probe) as m_probe, \
+             mock.patch.object(parser, "_parse_photo_single", return_value=fake_good) as m_single:
+            res = parser.parse_photo(b"raw_landscape", "receipt.jpg")
+
+        self.assertEqual(res["total"], 3.0)
+        # Probed -90 (None), then +90 (hit -> stopped before 0!).
+        self.assertEqual(m_probe.call_count, 2)
+        # Full pipeline ran ONLY ONCE, on the detected upright angle (+90).
+        m_single.assert_called_once_with(b"rot_90", filename="receipt.jpg")
+
+    def test_verified_tesseract_with_printed_date_skips_easyocr(self) -> None:
+        tess_lines = [
+            "7610244 Kruasāns, karameļu",
+            "0,59 X 2,000 gab 1,18 A",
+            "0080656 Hurma 1gab",
+            "0,99 X 2,000 gab 1,98 A",
+            "Kopā apmaksai 3,16",
+            "LAIKS 2026-12-14 15:00:00",
+        ]
+        with mock.patch.object(parser, "_paper_variant", return_value=object()), \
+             mock.patch.object(parser, "_ocr_tesseract", return_value=tess_lines), \
+             mock.patch.object(parser, "_ocr_easyocr") as m_easy:
+            res = parser.parse_photo(b"", "receipt.jpg")
+
+        self.assertEqual(res["engine"], "tesseract")
+        self.assertEqual(res["date"], "2026-12-14")
+        self.assertEqual(res["total"], 3.16)
+        self.assertTrue(res["total_match"])
+        m_easy.assert_not_called()
+
+    def test_missing_total_one_item_tesseract_does_not_beat_multi_item_easyocr(self) -> None:
+        # Regression: when Tesseract read 1 garbled item with NO printed total
+        # (mismatch=None) while EasyOCR read multiple items + printed total with
+        # a small mismatch, missing-total used to outrank EasyOCR and discard it.
+        tess_lines = [
+            "Alitmai ze skeles | 0,62 X; 00 gab. 0,62 B",
+            "1,29 X 1,340 KG 1,73 B",
+        ]
+        easy_lines = [
+            "7601105 Baltmaize šķēlēs",
+            "0,62 X 1,000 gab. 0,62 B",
+            "0080001 Kartupeļi",
+            "1,29 X 1,340 KG 1,73 B",
+            "Lidl Plus atlaide -0,18 B",
+            "Kopā apmaksai 1,95",
+        ]
+        with mock.patch.object(parser, "_paper_variant", return_value=object()), \
+             mock.patch.object(parser, "_ocr_tesseract", return_value=tess_lines), \
+             mock.patch.object(parser, "_preprocess_image", return_value=object()), \
+             mock.patch.object(parser, "_ocr_easyocr", return_value=(easy_lines, [])):
+            res = parser.parse_photo(b"", "receipt.jpg")
+
+        self.assertEqual(res["engine"], "easyocr")
+        self.assertEqual(len(res["items"]), 2)
+        self.assertEqual(res["total"], 1.95)
+
+    def test_ollama_glm_ocr_balances_and_skips_easyocr(self) -> None:
+        # When Tesseract fails on a soft/noisy receipt and local Ollama glm-ocr
+        # reads all items matching the printed total, EasyOCR must not even run.
+        glm_lines = [
+            "7601105 Baltmaize šķēlēs 600g",
+            "0,62 X 1,000 gab. 0,62 B",
+            "0080000 Banāni",
+            "1,29 X 1,340 KG 1,73 B",
+            "Lidl Plus atlaide -0,40 B",
+            "Kopā apmaksai 1,95",
+        ]
+        with mock.patch.object(parser, "_is_landscape_photo", return_value=False), \
+             mock.patch.object(parser, "_paper_variant", return_value=None), \
+             mock.patch.object(parser, "_ocr_ollama", return_value=("glm-ocr", glm_lines)) as m_oll, \
+             mock.patch.object(parser, "_ocr_easyocr") as m_easy:
+            res = parser.parse_photo(b"fake-jpeg-bytes", "P_20261214_165000.jpg")
+
+        self.assertEqual(res["engine"], "glm-ocr")
+        self.assertTrue(res["total_match"])
+        self.assertEqual(res["total"], 1.95)
+        self.assertEqual(len(res["items"]), 2)
+        self.assertEqual([it["weight"] for it in res["items"]], [600, 1340])
+        self.assertEqual([it["price"] for it in res["items"]], [0.62, 1.33])
+        m_oll.assert_called_once()
+        m_easy.assert_not_called()
+
+    def test_lidl_promo_and_next_line_negative_discounts(self) -> None:
+        # Discounts without "Lidl Plus" wording (`Akcija -0,40 B`,
+        # `Cenas samazinājums -0,30 A`, or `Atlaide` followed by `-0,25 B`)
+        # must all subtract from the preceding item instead of being ignored
+        # or treated as a summary discount.
+        lines = [
+            "7601105 Baltmaize šķēlēs",
+            "0,62 X 1,000 gab. 0,62 B",
+            "0080000 Banāni",
+            "1,29 X 1,340 KG 1,73 B",
+            "Akcija -0,40 B",
+            "0080001 Āboli",
+            "1,50 X 1,000 KG 1,50 B",
+            "Atlaide",
+            "-0,25 B",
+            "Atlaide 0,65",
+            "Kopā apmaksai 3,20",
+        ]
+        res = parser.parse_ocr_text("\n".join(lines))
+        self.assertTrue(res["total_match"])
+        self.assertEqual(res["mismatch"], 0.0)
+        self.assertEqual([it["price"] for it in res["items"]], [0.62, 1.33, 1.25])
+
 
 if __name__ == "__main__":
     unittest.main()

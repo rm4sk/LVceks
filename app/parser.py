@@ -11,7 +11,9 @@ shows in an editable preview before the user saves it.
 """
 from __future__ import annotations
 
+import base64
 import io
+import json
 import os
 import re
 import subprocess
@@ -20,6 +22,7 @@ import threading
 import unicodedata
 from datetime import date
 from typing import Any
+from urllib import request as urlrequest
 
 from categories import short_aliases, short_ru
 
@@ -48,6 +51,8 @@ CODE_RE = re.compile(
 CODE_ONLY_RE = re.compile(rf"^\s*[{re.escape(CODE_LEAD)}]{{0,1}}\s*(\d{{7,8}})\s*$")
 DATE_ISO_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 DATE_DOT_RE = re.compile(r"(\d{2})\.(\d{2})\.(\d{4})")
+# Lidl receipt barcode ends in DDMMYY, e.g. `0888010009569284121126` -> 2026-11-12.
+DATE_LIDL_BARCODE_RE = re.compile(r"(?<!\d)0888\d{12}(\d{2})(\d{2})(\d{2})(?!\d)")
 DATE_FILE_RE = re.compile(r"(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)")
 DATE_FILE_DASH_RE = re.compile(r"(?<!\d)(20\d{2})[-_.](\d{2})[-_.](\d{2})(?!\d)")
 DATE_FILE_DOT_RE = re.compile(r"(?<!\d)(\d{2})\.(\d{2})\.(20\d{2})(?!\d)")
@@ -303,6 +308,12 @@ def detect_date(text: str) -> str | None:
     if m:
         d, mo, y = map(int, m.groups())
         value = _plausible_date(y, mo, d)
+        if value:
+            return value
+    m = DATE_LIDL_BARCODE_RE.search(text)
+    if m:
+        d, mo, yy = map(int, m.groups())
+        value = _plausible_date(2000 + yy, mo, d)
         if value:
             return value
     return None
@@ -706,6 +717,113 @@ _easyocr_reader = None
 OCR_MAX_SIDE = max(1000, min(4000, int(os.environ.get("EASYOCR_MAX_SIDE") or "2600")))
 OCR_MAG_RATIO = max(1.0, min(3.0, float(os.environ.get("EASYOCR_MAG_RATIO") or "1.6")))
 
+# Optional local on-demand Vision/OCR model via Ollama (e.g. `glm-ocr`, 0.9B).
+# Uses `keep_alive=0` by default so the model unloads from RAM right after each
+# receipt is parsed.  Set LVCEKS_OLLAMA_URL=off to disable completely.
+OLLAMA_URL = (os.environ.get("LVCEKS_OLLAMA_URL") or "http://127.0.0.1:11434").strip().rstrip("/")
+OLLAMA_MODEL = (os.environ.get("LVCEKS_OLLAMA_MODEL") or "").strip()
+OLLAMA_KEEP_ALIVE_RAW = (os.environ.get("LVCEKS_OLLAMA_KEEP_ALIVE") or "0").strip()
+OLLAMA_MAX_SIDE = max(500, min(1400, int(os.environ.get("LVCEKS_OLLAMA_MAX_SIDE") or "860")))
+OLLAMA_TIMEOUT = max(30, int(os.environ.get("LVCEKS_OLLAMA_TIMEOUT") or "180"))
+
+
+def _ollama_keep_alive() -> int | str:
+    if OLLAMA_KEEP_ALIVE_RAW.isdigit():
+        return int(OLLAMA_KEEP_ALIVE_RAW)
+    return OLLAMA_KEEP_ALIVE_RAW or 0
+
+
+def _ollama_model() -> str | None:
+    """Return an available local OCR model name from Ollama, or None if unreachable."""
+    if not OLLAMA_URL or OLLAMA_URL.lower() in {"0", "off", "none", "false"}:
+        return None
+    try:
+        with urlrequest.urlopen(f"{OLLAMA_URL}/api/tags", timeout=0.5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+    models = [str(m.get("name") or "") for m in payload.get("models") or []]
+    if OLLAMA_MODEL:
+        for name in models:
+            if name == OLLAMA_MODEL or name.split(":")[0] == OLLAMA_MODEL:
+                return name
+        return OLLAMA_MODEL if models else None
+    for name in models:
+        if name.split(":")[0] == "glm-ocr":
+            return name
+    return None
+
+
+def _ollama_image_b64(data: bytes) -> str:
+    """Crop table background with a safe margin and resize for fast VLM OCR."""
+    from PIL import Image, ImageOps
+
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+    cropped = _paper_crop(im)
+    if cropped is not im:
+        im = cropped
+    if max(im.size) > OLLAMA_MAX_SIDE:
+        ratio = OLLAMA_MAX_SIDE / max(im.size)
+        im = im.resize(
+            (max(1, int(im.width * ratio)), max(1, int(im.height * ratio))),
+            Image.LANCZOS,
+        )
+    if im.width > 520:
+        ratio = 520 / im.width
+        im = im.resize((520, max(1, int(im.height * ratio))), Image.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=88)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _ocr_ollama(data: bytes, model: str | None = None) -> tuple[str, list[str]] | None:
+    """Run on-demand local OCR via Ollama (`glm-ocr`), unloading weights after use."""
+    if not data:
+        return None
+    chosen = model or _ollama_model()
+    if not chosen:
+        return None
+    b64 = _ollama_image_b64(data)
+    payload = {
+        "model": chosen,
+        "messages": [
+            {
+                "role": "user",
+                "content": "Text Recognition:",
+                "images": [b64],
+            }
+        ],
+        "stream": True,
+        "keep_alive": _ollama_keep_alive(),
+        "options": {
+            "temperature": 0,
+            "num_predict": 900,
+            "stop": ["KARTES APMAKSAS", "SAGLABĀJIET", "Paldies par"],
+        },
+    }
+    req = urlrequest.Request(
+        f"{OLLAMA_URL}/api/chat",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    chunks: list[str] = []
+    with _ocr_lock:
+        with urlrequest.urlopen(req, timeout=OLLAMA_TIMEOUT) as resp:
+            for raw_line in resp:
+                if not raw_line.strip():
+                    continue
+                obj = json.loads(raw_line.decode("utf-8"))
+                piece = (obj.get("message") or {}).get("content")
+                if piece:
+                    chunks.append(piece)
+    text = "".join(chunks)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    engine_label = chosen.split(":")[0] or "ollama"
+    return engine_label, lines
+
 
 def _gpu_available() -> bool:
     """GPU есть — используем его (ПК), нет — тихо остаёмся на CPU (N100)."""
@@ -958,26 +1076,54 @@ def _join_split_qty(lines: list[str]) -> list[str]:
 
 
 def _is_money_only(line: str) -> bool:
-    return bool(re.fullmatch(rf"\s*[-~−]?\s*{NUM}\s*[A-ZА-Я]?\s*", line, re.IGNORECASE))
+    return bool(re.fullmatch(r"\s*[-~−]?\s*\d+[.,]\d{1,2}\s*[A-ZА-Я]?\s*", line, re.IGNORECASE))
+
+
+def _is_negative_discount_line(line: str) -> bool:
+    """Any non-item line in Lidl's item area carrying a negative EUR amount.
+
+    Lidl uses several discount labels (`Lidl Plus atlaide`, `Akcija`,
+    `Cenas samazinājums`, `Nocenošana`, `Kupons`, `-30%`, etc.) and OCR may
+    mangle the label text, but every item discount ends in `-X,XX [A-Z]?`.
+    """
+    squeezed = _squeeze_numbers(line)
+    if CODE_RE.match(squeezed) or CODE_ONLY_RE.match(squeezed) or QTY_LINE_RE.search(squeezed):
+        return False
+    return bool(re.search(r"[-−~]\s*\d+[.,]\d{2}(?!\d)\s*[A-ZА-Я]?\s*$", squeezed))
 
 
 def _is_discount(line: str) -> bool:
-    return bool(re.search(r"atla[i1l]d", strip_diacritics(line).lower()))
+    low = strip_diacritics(line).lower()
+    if re.search(r"at[l1i]a[i1l]d", low):
+        return True
+    # Item-level Lidl Plus / promo / price-reduction discount lines
+    if re.search(r"\blid[l1i\]\)]\s+plus\b", low) and not re.search(r"ietaup", low):
+        return True
+    if re.search(r"\b(?:akcij|kupon|noceno|samazinaj)\w*", low) and _is_negative_discount_line(line):
+        return True
+    if _is_negative_discount_line(line) and not _is_money_only(line):
+        return True
+    return False
 
 
-def _is_summary_discount(line: str) -> bool:
+def _is_summary_discount(line: str, next_line: str = "") -> bool:
     """`Atlaide 1,90` under the items is the total of all Lidl Plus discounts.
 
     It is not another discount for the last item: applying it again used to
     turn a 1,98 € item into 0,00 €.  Item-level lines say `Lidl Plus atlaide`
-    and carry a minus sign.
+    and carry a minus sign (either on the same line or the following line).
+    OCR may prepend table-edge noise (`S Atlaide 1,14`, `ZS = Atlaide 0,67`).
     """
     low = strip_diacritics(line).lower()
-    if not re.match(r"\s*atlaide\b", low):
+    if not re.search(r"\batla[i1l]d[e6c]?\b", low):
         return False
-    if "lidl" in low:
+    if any(tok in low for tok in ("lidl", "plus", "lid]", "lid)")):
         return False
-    return "-" not in low
+    if re.search(r"[-−~]\s*\d", low):
+        return False
+    if next_line and _is_money_only(next_line) and re.search(r"[-−~]\s*\d", next_line):
+        return False
+    return True
 
 
 def _amount_from_line(line: str) -> float | None:
@@ -1125,6 +1271,11 @@ def _build_lidl_item(
             price = trailing_price
         name = trailing_clean
 
+    if price is None and qty_seen and expected is not None and expected > 0:
+        # OCR sometimes clips or mangles the right-column amount (`1,95 X 1,000 gab,`),
+        # leaving unit_price × qty intact.  Use it instead of dropping the item.
+        price = expected
+
     full_name = normalize_name(" ".join([name, *extra]), ocr=True)
     if not full_name or price is None:
         return None
@@ -1178,6 +1329,9 @@ def _parse_lidl_lines(
     last_discount: tuple[int, float] | None = None
     i = 0
     while i < len(item_area):
+        if i in consumed:
+            i += 1
+            continue
         line = item_area[i]
         code = CODE_RE.match(line)
         code_only = CODE_ONLY_RE.match(line)
@@ -1203,7 +1357,12 @@ def _parse_lidl_lines(
             block: list[str] = []
             while j < len(item_area):
                 nxt = item_area[j]
-                if CODE_RE.match(nxt) or CODE_ONLY_RE.match(nxt) or _is_discount(nxt):
+                if (
+                    CODE_RE.match(nxt)
+                    or CODE_ONLY_RE.match(nxt)
+                    or _is_discount(nxt)
+                    or (block and _is_negative_discount_line(nxt))
+                ):
                     break
                 block.append(nxt)
                 j += 1
@@ -1213,11 +1372,12 @@ def _parse_lidl_lines(
                     items.append(item)
             i = j
             continue
-        if _is_summary_discount(line):
+        next_ln = item_area[i + 1] if i + 1 < len(item_area) else ""
+        if _is_summary_discount(line, next_ln):
             # `Atlaide 1,90` is a summary, not a discount for the last item.
             i += 1
             continue
-        if items and _is_discount(line):
+        if items and (_is_discount(line) or _is_negative_discount_line(line)):
             discount = _discount_amount(line, item_area, i, consumed)
             if discount:
                 # `Lidl Plus atlaide` + `Atlaide 0,14` often describe the same
@@ -1712,17 +1872,32 @@ def parse_ocr_text(
     return result
 
 
-def _candidate_score(result) -> tuple[int, int]:
+def _candidate_score(result) -> tuple[int, int, int, float]:
     """How well an OCR attempt explains the receipt's own arithmetic.
 
-    First the printed total must agree with the items (or be absent), then the
-    attempt that recovered more items wins.  Nothing is ever adjusted to match.
+    A verified balance against a printed total wins first; an attempt with no
+    printed total (`mismatch is None`) must NEVER outrank an engine that found
+    the printed total and recovered more items.  Nothing is ever adjusted to match.
     """
     if result is None:
-        return (-1, -1)
+        return (-1, -1, -1, -1e9)
+    items = result.get("items") or []
+    valid_items = sum(
+        1
+        for it in items
+        if not isinstance(it, dict)
+        or float(it.get("price") or 0) > 0
+        or DEPOSIT_RE.search(str(it.get("name") or ""))
+    )
     mismatch = result.get("mismatch")
-    fits = 1 if (mismatch is None or abs(mismatch) <= 0.02) else 0
-    return (fits, len(result["items"]))
+    has_total = bool(result.get("total_source"))
+    if mismatch is not None and abs(mismatch) <= 0.02:
+        rank = 2 if has_total else 1
+        closeness = 0.0
+    else:
+        rank = 0
+        closeness = -abs(float(mismatch)) if mismatch is not None else -1e6
+    return (rank, valid_items, len(items), closeness)
 
 
 def _needs_second_pass(result) -> bool:
@@ -1790,43 +1965,152 @@ def _is_landscape_photo(data: bytes) -> bool:
         return False
 
 
+def _fast_tesseract_probe(data: bytes, filename: str | None = None):
+    """Quick low-res Tesseract pass (~1-2s on N100) to detect photo orientation."""
+    from PIL import Image, ImageOps
+
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+    im = _paper_crop(im)
+    if im.width < 150 or im.height < 150:
+        return None
+    if im.width > 1200:
+        im = im.resize((1200, max(1, int(im.height * 1200 / im.width))), Image.LANCZOS)
+    gray = ImageOps.autocontrast(im.convert("L"), cutoff=1)
+    lines = _ocr_tesseract(gray, psm=6)
+    return _photo_attempt(lines, filename)
+
+
+def _apply_strongest_total(
+    attempts: list[tuple[str, list[str], dict[str, Any]]],
+) -> None:
+    """Propagate the strongest printed total across weaker attempts before scoring.
+
+    Without this, an attempt that failed to read the total at all (`mismatch=None`)
+    cannot be compared fairly against an attempt that read `Kopā apmaksai`.
+    """
+    source_result = max(
+        attempts,
+        key=lambda a: (TOTAL_SOURCE_RANK.get(a[2].get("total_source"), 0)),
+        default=None,
+    )
+    if source_result is None or not source_result[2].get("total_source"):
+        return
+    src_name = source_result[2]["total_source"]
+    src_rank = TOTAL_SOURCE_RANK.get(src_name, 0)
+    printed_total = source_result[2]["total"]
+    for _name, _lines, res in attempts:
+        if TOTAL_SOURCE_RANK.get(res.get("total_source"), 0) < src_rank:
+            _retotal(res, printed_total)
+            res["total_source"] = src_name
+
+
+def _is_verified_fast_result(result: dict[str, Any] | None, lines: list[str] | None) -> bool:
+    """True when fast Tesseract already read a complete, balanced receipt with printed date."""
+    if result is None or not lines:
+        return False
+    if not result.get("total_source"):
+        return False
+    mismatch = result.get("mismatch")
+    if mismatch is None or abs(mismatch) > 0.02:
+        return False
+    if len(result.get("items") or []) < 2:
+        return False
+    if any("цена не распознана" in w for w in result.get("warnings") or []):
+        return False
+    return bool(detect_date("\n".join(lines)))
+
+
 def _parse_photo_single(data: bytes, filename: str | None = None) -> dict[str, Any]:
-    image = _preprocess_image(data)
+    attempts: list[tuple[str, list[str], dict[str, Any]]] = []
+    attempt_notes: list[str] = []
+
+    # Fast offline pass first (Tesseract on cropped paper: ~2-4s on N100 vs ~37s
+    # for EasyOCR).  Try PSM 6 (uniform block) and, if needed, PSM 4 (variable
+    # column).  Skip slow EasyOCR only when Tesseract already produced a balanced
+    # receipt with a verified printed total AND printed date.
+    tess_variant = None
+    try:
+        tess_variant = _paper_variant(data)
+    except Exception:
+        tess_variant = None
+
+    best: dict[str, Any] | None = None
+    if tess_variant is not None:
+        seen_tess_texts: set[str] = set()
+        for psm in (6, 4):
+            if best is not None and not _needs_second_pass(best) and best.get("total_source"):
+                break
+            try:
+                t_lines = _ocr_tesseract(tess_variant, psm=psm)
+            except Exception:
+                break
+            joined = "\n".join(t_lines)
+            if not joined or joined in seen_tess_texts:
+                continue
+            seen_tess_texts.add(joined)
+            t_result = _photo_attempt(t_lines, filename)
+            if t_result is not None:
+                attempts.append(("tesseract", t_lines, t_result))
+                attempt_notes.append(
+                    f"tess{psm}:{len(t_result['items'])}/{t_result['total']}({t_result.get('total_source')})"
+                )
+            else:
+                attempt_notes.append(f"tess{psm}:0")
+            if attempts:
+                _apply_strongest_total(attempts)
+                best = max((a[2] for a in attempts), key=_candidate_score)
+
+    best_tess_lines = next(
+        (lines for _name, lines, result in attempts if result is best), None
+    )
+    need_heavy = not _is_verified_fast_result(best, best_tess_lines)
+
+    # Local on-demand Vision/OCR model (Ollama `glm-ocr`, 0.9B, keep_alive=0).
+    # Much cleaner than EasyOCR on wrinkled/blurry thermal paper and unloads
+    # from RAM immediately after each receipt instead of holding PyTorch open.
+    if need_heavy and data:
+        try:
+            ollama_out = _ocr_ollama(data)
+        except Exception:
+            ollama_out = None
+        if ollama_out is not None:
+            o_engine, o_lines = ollama_out
+            o_result = _photo_attempt(o_lines, filename)
+            if o_result is not None:
+                attempts.append((o_engine, o_lines, o_result))
+                attempt_notes.append(
+                    f"{o_engine}:{len(o_result['items'])}/{o_result['total']}({o_result.get('total_source')})"
+                )
+                _apply_strongest_total(attempts)
+                best = max((a[2] for a in attempts), key=_candidate_score)
+                # GLM-OCR is substantially more accurate than legacy EasyOCR on
+                # thermal paper: once it extracted items AND a printed total,
+                # skip slow PyTorch/EasyOCR (saves ~45s and ~4 GB RAM on N100).
+                if best.get("total_source") and len(best.get("items") or []) >= 1:
+                    need_heavy = False
+            else:
+                attempt_notes.append(f"{o_engine}:0")
 
     primary_error: Exception | None = None
     primary_lines: list[str] | None = None
-    try:
-        primary_lines, _boxes = _ocr_easyocr(image)
-    except Exception as exc:  # easyocr missing/broken
-        primary_error = exc
-
-    attempts: list[tuple[str, list[str], dict[str, Any]]] = []
-    if primary_lines is not None:
-        primary_result = _photo_attempt(primary_lines, filename)
-        if primary_result is not None:
-            attempts.append(("easyocr", primary_lines, primary_result))
-
-    best = attempts[0][2] if attempts else None
-
-    # A soft or over-compressed photo makes EasyOCR lose the `X ... gab`
-    # quantity lines almost completely, while Tesseract still reads them.  When
-    # the first attempt cannot explain the receipt, try the offline engine on
-    # the cropped paper and keep whichever attempt fits the printed total.
-    if _needs_second_pass(best):
+    if need_heavy:
         try:
-            variant = _paper_variant(data)
-            if variant is not None:
-                second_lines = _ocr_tesseract(variant)
-                second_result = _photo_attempt(second_lines, filename)
-                if second_result is not None:
-                    attempts.append(("tesseract", second_lines, second_result))
-                    if _candidate_score(second_result) > _candidate_score(best):
-                        best = second_result
-        except Exception:
-            # Tesseract is optional: keep the EasyOCR result instead.
-            pass
+            image = _preprocess_image(data)
+            primary_lines, _boxes = _ocr_easyocr(image)
+        except Exception as exc:  # easyocr missing/broken
+            primary_error = exc
 
-    if best is None:
+        if primary_lines is not None:
+            primary_result = _photo_attempt(primary_lines, filename)
+            if primary_result is not None:
+                attempts.append(("easyocr", primary_lines, primary_result))
+                attempt_notes.append(
+                    f"easy:{len(primary_result['items'])}/{primary_result['total']}({primary_result.get('total_source')})"
+                )
+            else:
+                attempt_notes.append("easy:0")
+
+    if not attempts:
         if primary_lines is None and primary_error is not None:
             raise RuntimeError(f"Не удалось распознать фото: {primary_error}")
         raise ValueError(
@@ -1834,47 +2118,41 @@ def _parse_photo_single(data: bytes, filename: str | None = None) -> dict[str, A
             "или введите данные вручную."
         )
 
-    # The item list is the best-effort reading, but the printed total is a fact
-    # from the receipt: never let a weak total (a misread VAT row) make a
-    # half-read receipt look balanced.
-    source_result = max(
-        attempts,
-        key=lambda a: (TOTAL_SOURCE_RANK.get(a[2].get("total_source"), 0)),
-        default=None,
-    )
-    if source_result is not None:
-        printed_total = source_result[2]["total"]
-        stronger = TOTAL_SOURCE_RANK.get(
-            source_result[2].get("total_source"), 0
-        ) > TOTAL_SOURCE_RANK.get(best.get("total_source"), 0)
-        if stronger and source_result[2].get("total_source"):
-            best = _retotal(best, printed_total)
-
-    engine = next(
-        (name for name, _lines, result in attempts if result is best), "easyocr"
-    )
+    # Compare all attempts fairly against the strongest printed total found.
+    _apply_strongest_total(attempts)
+    best_attempt = max(attempts, key=lambda a: _candidate_score(a[2]))
+    engine, best_lines, best = best_attempt
     best["engine"] = engine
-    best_lines = next(
-        (lines for _name, lines, result in attempts if result is best), None
-    )
-    if best_lines is not None:
-        best["raw_text"] = "\n".join(best_lines)[:20000]
-        if not detect_date("\n".join(best_lines)):
-            for _name, lines, _result in attempts:
-                printed_date = detect_date("\n".join(lines))
-                if printed_date:
-                    best["date"] = printed_date
-                    best["warnings"] = [
-                        w for w in best["warnings"] if "Дата не найдена" not in w
-                    ]
-                    break
+    best["_attempts"] = ", ".join(attempt_notes)
+    best["raw_text"] = "\n".join(best_lines)[:20000]
+    if not detect_date("\n".join(best_lines)):
+        for _name, lines, _result in attempts:
+            printed_date = detect_date("\n".join(lines))
+            if printed_date:
+                best["date"] = printed_date
+                best["warnings"] = [
+                    w for w in best["warnings"] if "Дата не найдена" not in w
+                ]
+                break
     return best
 
 
 def parse_photo(data: bytes, filename: str | None = None) -> dict[str, Any]:
     """Parse a receipt photo, auto-rotating sideways (stripped-EXIF) shots."""
     if not _is_landscape_photo(data):
-        return _parse_photo_single(data, filename=filename)
+        try:
+            return _parse_photo_single(data, filename=filename)
+        except ValueError:
+            # Rare case: portrait photo taken upside-down (180°).  Check cheaply
+            # with Tesseract before giving up.
+            try:
+                flipped = _rotated_bytes(data, 180)
+                probe = _fast_tesseract_probe(flipped, filename=filename)
+                if probe is not None and len(probe.get("items") or []) >= 1:
+                    return _parse_photo_single(flipped, filename=filename)
+            except Exception:
+                pass
+            raise
 
     def _orient_score(res: dict[str, Any] | None) -> tuple[int, int]:
         if res is None:
@@ -1890,11 +2168,42 @@ def parse_photo(data: bytes, filename: str | None = None) -> dict[str, Any]:
         return (rank, len(res.get("items") or []))
 
     # Chat apps often strip EXIF orientation, leaving receipt photos sideways
-    # (wider than tall). Try 90° CW, then 90° CCW, then original orientation.
+    # (wider than tall).  Never run 40-second EasyOCR three times just to find
+    # which way is up: probe (-90, 90, 0) with fast low-res Tesseract (~1-2s
+    # each) first, pick the upright orientation, and run full OCR only once.
+    angles = (-90, 90, 0)
+    rotated_cache: dict[int, bytes] = {0: data}
+    best_probe_angle: int | None = None
+    best_probe_score: tuple[int, int] = (-1, -1)
+    for angle in angles:
+        cand = data if angle == 0 else _rotated_bytes(data, angle)
+        rotated_cache[angle] = cand
+        try:
+            probe = _fast_tesseract_probe(cand, filename=filename)
+        except Exception:
+            best_probe_angle = None
+            break
+        score = _orient_score(probe)
+        if score > best_probe_score and probe is not None and len(probe.get("items") or []) >= 1:
+            best_probe_score = score
+            best_probe_angle = angle
+        # Upright orientation stands out cleanly (upside-down/sideways yield 0
+        # items), so stop probing remaining angles as soon as we have a clear hit.
+        if probe is not None and (
+            (score[0] >= 1 and score[1] >= 2) or score[1] >= 3
+        ):
+            break
+
+    if best_probe_angle is not None:
+        return _parse_photo_single(rotated_cache[best_probe_angle], filename=filename)
+
+    # Fallback (Tesseract unavailable or photo too soft for quick probe):
+    # try full pipeline per angle, stopping as soon as an upright orientation
+    # clearly parses items + total so CPU-only servers don't burn 2+ minutes.
     best: dict[str, Any] | None = None
     last_error: Exception | None = None
-    for angle in (-90, 90, 0):
-        candidate_bytes = data if angle == 0 else _rotated_bytes(data, angle)
+    for angle in angles:
+        candidate_bytes = rotated_cache.get(angle) or (data if angle == 0 else _rotated_bytes(data, angle))
         try:
             res = _parse_photo_single(candidate_bytes, filename=filename)
         except Exception as exc:
@@ -1902,7 +2211,7 @@ def parse_photo(data: bytes, filename: str | None = None) -> dict[str, Any]:
             continue
         if _orient_score(res) > _orient_score(best):
             best = res
-        if res.get("total_match") and res.get("total_source") and len(res.get("items") or []) >= 2:
+        if res.get("total_source") and len(res.get("items") or []) >= 2:
             break
     if best is not None:
         return best

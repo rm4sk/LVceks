@@ -361,6 +361,67 @@ class HttpSecurityTests(unittest.TestCase):
         status, _ = self.request("GET", "/tessdata/../server.py", headers=self.host)
         self.assertEqual(status, 403)
 
+    def test_background_import_queue_auto_saves_and_clears_warnings_on_edit(self) -> None:
+        maxima_pdf = (ROOT / "tests" / "fixtures" / "maxima_769.pdf").read_bytes()
+        hdrs = {
+            **self.host,
+            "Origin": f"http://127.0.0.1:{self.port}",
+            "Content-Type": "application/pdf",
+            "X-File-Name": "maxima_769.pdf",
+            "X-Owner-Id": "me",
+        }
+        status, raw = self.request("POST", "/api/import/queue", maxima_pdf, headers=hdrs)
+        self.assertEqual(status, 202)
+        job = json.loads(raw.decode("utf-8"))["job"]
+        self.assertIn(job["status"], {"queued", "processing", "done"})
+
+        # Wait briefly for the background worker to finish and auto-save.
+        server._IMPORT_QUEUE.join()
+
+        status, raw = self.request("GET", "/api/state", headers=self.host)
+        self.assertEqual(status, 200)
+        state = json.loads(raw.decode("utf-8"))
+        done_job = next(j for j in state["jobs"] if j["id"] == job["id"])
+        self.assertEqual(done_job["status"], "done")
+        self.assertIsNotNone(done_job["receiptId"])
+        saved = next(r for r in state["receipts"] if r["id"] == done_job["receiptId"])
+        self.assertEqual(saved["store"], "Maxima")
+        self.assertEqual(saved["total"], 7.69)
+
+        # Warnings saved on a receipt clear automatically once edited & saved.
+        json_hdrs = {
+            **self.host,
+            "Origin": f"http://127.0.0.1:{self.port}",
+            "Content-Type": "application/json",
+        }
+        status, raw = self.request(
+            "POST",
+            "/api/receipts",
+            json.dumps({
+                "id": "r_warn",
+                "store": "Lidl",
+                "date": "2026-12-14",
+                "items": [{"name": "Banāni", "weight": 1340, "price": 1.73}],
+                "warnings": ["Сумма позиций отличается на 0,40 €"],
+            }).encode(),
+            headers=json_hdrs,
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(len(json.loads(raw.decode("utf-8"))["receipt"]["warnings"]), 1)
+
+        status, raw = self.request(
+            "PUT",
+            "/api/receipts/r_warn",
+            json.dumps({
+                "store": "Lidl",
+                "date": "2026-12-14",
+                "items": [{"name": "Banāni", "weight": 1340, "price": 1.33}],
+            }).encode(),
+            headers=json_hdrs,
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn("warnings", json.loads(raw.decode("utf-8"))["receipt"])
+
 
 if __name__ == "__main__":
     unittest.main()
